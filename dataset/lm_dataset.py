@@ -29,7 +29,9 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
     return conversations
 
 def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_think=None):
-    # 以80%概率移除空思考标签
+    '''
+    remove the empty <think>...</think> blocks from the prompt content based on 80% probability.
+    '''
     if '<think>\n\n</think>\n\n' in prompt_content:
         if remove_empty_think is None:
             remove_empty_think = random.random() > empty_think_ratio
@@ -49,12 +51,12 @@ class PretrainDataset(Dataset):
 
     def __getitem__(self, index):
         sample = self.samples[index]
-        tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids
-        tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
-        input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
+        tokens = self.tokenizer(str(sample['text']), add_special_tokens=False, max_length=self.max_length - 2, truncation=True).input_ids # text -> tokens
+        tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id] # add BOS (beginning of sequence) and EOS (end of sequence) tokens
+        input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens)) # pad to max_length
         input_ids = torch.tensor(input_ids, dtype=torch.long)
         labels = input_ids.clone()
-        labels[input_ids == self.tokenizer.pad_token_id] = -100
+        labels[input_ids == self.tokenizer.pad_token_id] = -100 # set padding tokens to -100 to ignore them in the loss
         return input_ids, labels
 
 
@@ -89,6 +91,10 @@ class SFTDataset(Dataset):
         )
 
     def generate_labels(self, input_ids):
+        '''
+        Only assistant response tokens, including the end-of-message marker, are used for loss calculation.
+        All other tokens (including: system/user messages, assitant prefixes, and padding) have labels set to -100 to be ignored in the loss.
+        '''
         labels = [-100] * len(input_ids)
         i = 0
         while i < len(input_ids):
@@ -137,18 +143,23 @@ class DPODataset(Dataset):
 
     def __getitem__(self, index):
         sample = self.samples[index]
+
+        # a sample contains 2 conversations, one is chosen and the other is rejected
         chosen = sample['chosen']  # 是一个 list，里面包含若干 {role, content}
         rejected = sample['rejected']  # 同上
+
         chosen_prompt = self.tokenizer.apply_chat_template(
             chosen, tokenize=False, add_generation_prompt=False
         )
-
         rejected_prompt = self.tokenizer.apply_chat_template(
             rejected, tokenize=False, add_generation_prompt=False
         )
+
+        # remove empty <think>...</think> blocks with 80% probability
         remove_empty_think = random.random() > 0.2
         chosen_prompt = post_processing_chat(chosen_prompt, remove_empty_think=remove_empty_think)
         rejected_prompt = post_processing_chat(rejected_prompt, remove_empty_think=remove_empty_think)
+
         chosen_encoding = self.tokenizer(
             chosen_prompt, truncation=True, max_length=self.max_length, padding='max_length'
         )
@@ -158,9 +169,10 @@ class DPODataset(Dataset):
 
         chosen_input_ids = chosen_encoding['input_ids']
         chosen_loss_mask = self.generate_loss_mask(chosen_input_ids)
-
         rejected_input_ids = rejected_encoding['input_ids']
         rejected_loss_mask = self.generate_loss_mask(rejected_input_ids)
+
+        # Prepare the input tensors for the model
         x_chosen = torch.tensor(chosen_input_ids[:-1], dtype=torch.long)
         y_chosen = torch.tensor(chosen_input_ids[1:], dtype=torch.long)
         mask_chosen = torch.tensor(chosen_loss_mask[1:], dtype=torch.long)
@@ -178,6 +190,18 @@ class DPODataset(Dataset):
         }
 
     def generate_loss_mask(self, input_ids):
+        '''
+        Generate a loss mask for the given input IDs.
+
+        The loss mask indicates which positions should be used for computing the loss.
+
+        The format of the loss mask is as follows:
+        - 1: The position is used for loss computation.
+        - 0: The position is ignored in loss computation.
+
+        Region:  User message   Assistant prefix   Assistant response and end marker   Padding
+        Mask:         0                0                          1                       0
+        '''
         loss_mask = [0] * len(input_ids)
         i = 0
         while i < len(input_ids):
@@ -213,7 +237,7 @@ class RLAIFDataset(Dataset):
         conversations = pre_processing_chat(conversations)
         use_thinking = random.random() < self.thinking_ratio
         return self.tokenizer.apply_chat_template(
-            conversations[:-1],
+            conversations[:-1], # remove the last message, which is the ground truth answer
             tokenize=False,
             open_thinking=use_thinking,
             add_generation_prompt=True
@@ -222,6 +246,7 @@ class RLAIFDataset(Dataset):
         sample = self.samples[index]
         prompt = self.create_chat_prompt(sample['conversations'])
 
+        # The model is expected to generate the answer, so we only return the prompt.
         return {
             'prompt': prompt,
             'answer': ""

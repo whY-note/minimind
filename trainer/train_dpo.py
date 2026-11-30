@@ -43,8 +43,8 @@ def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
     chosen_policy_log_probs = policy_log_probs[:batch_size // 2]
     reject_policy_log_probs = policy_log_probs[batch_size // 2:]
 
-    pi_logratios = chosen_policy_log_probs - reject_policy_log_probs
-    ref_logratios = chosen_ref_log_probs - reject_ref_log_probs
+    pi_logratios = chosen_policy_log_probs - reject_policy_log_probs # current policy log ratio
+    ref_logratios = chosen_ref_log_probs - reject_ref_log_probs # reference policy log ratio
     logits = pi_logratios - ref_logratios
     loss = -F.logsigmoid(beta * logits)
     return loss.mean()

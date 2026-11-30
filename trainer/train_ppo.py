@@ -28,6 +28,9 @@ warnings.filterwarnings('ignore')
 
 # 自定义的Critic模型，继承自MiniMindLM
 class CriticModel(MiniMindForCausalLM):
+    '''
+    Critic: a value function approximator that estimates the expected return (value) of a given state (input sequence).
+    '''
     def __init__(self, params):
         super().__init__(params)
         # lm_head 不参与 forward，仅靠 tie_word_embeddings 与 embed_tokens 共享权重，解绑后 DDP 会报未使用参数
@@ -37,9 +40,9 @@ class CriticModel(MiniMindForCausalLM):
         # 使用基础模型获取隐藏状态
         outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
         hidden_states = self.model.norm(outputs[0])
-        # 使用value_head获取价值估计
+        # lm_head is not used in the forward pass, use value_head to get value estimates
         values = self.value_head(hidden_states).squeeze(-1)
-        return values
+        return values # [B, seq_len]
 
 
 def calculate_rewards(prompts, responses, reward_model):
@@ -52,12 +55,16 @@ def calculate_rewards(prompts, responses, reward_model):
             matches = re.findall(pattern, prompt, re.DOTALL)
             messages = [{"role": role, "content": content.strip()} for role, content in matches]
             answer = response
+
+            # The requirment of length
             rewards[i] += 0.5 if 20 <= len(response.strip()) <= 800 else -0.5
+            # The requirment of thinking
             if '</think>' in response:
                 thinking_content, answer_content = response.split('</think>', 1)
                 rewards[i] += 1.0 if 20 <= len(thinking_content.strip()) <= 300 else -0.5
                 rewards[i] += 0.25 if response.count('</think>') == 1 else -0.25
                 answer = answer_content.strip()
+            # The requirment of reducing repetition
             rewards[i] -= rep_penalty(answer)
 
             score = reward_model.get_score(messages, answer)
@@ -70,6 +77,7 @@ def calculate_rewards(prompts, responses, reward_model):
 
 
 def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_scheduler, critic_scheduler, reward_model, start_step=0, wandb=None):
+    # set actor and critic models to train mode
     actor_model.train()
     critic_model.train()
     grad_accum_step = 0
@@ -79,6 +87,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
         enc = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=args.max_seq_len,
                         padding_side="left").to(args.device)  # input_ids: [B, P], attention_mask: [B, P]
 
+        # generate responses
         rollout_result = rollout_engine.rollout(
             prompt_ids=enc.input_ids,
             attention_mask=enc.attention_mask,
@@ -86,11 +95,11 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
             max_new_tokens=args.max_gen_len,
             temperature=0.8,
         )
-        gen_out = rollout_result.output_ids
-        completion_ids = rollout_result.completion_ids
-        prompt_lens = rollout_result.prompt_lens.to(args.device)
+        gen_out = rollout_result.output_ids # prompt + response [B, P+R]
+        completion_ids = rollout_result.completion_ids # response only [B, R]
+        prompt_lens = rollout_result.prompt_lens.to(args.device) # start position of the response in the generated sequence [B]
         responses_text = rollout_result.completions
-        old_resp_logp = rollout_result.per_token_logps.to(args.device)
+        old_resp_logp = rollout_result.per_token_logps.to(args.device) # log probabilities of the generated responses by the old policy [B, R]
         rewards = calculate_rewards(prompts, responses_text, reward_model)  # [B]
 
         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
@@ -122,30 +131,41 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
         resp_value_mask = resp_policy_mask.clone()
 
         with torch.no_grad():  # Rollout阶段只需推理获取old_logp和old_values，切断梯度省显存
+            # calculate old values using the critic model
             critic_for_rollout = critic_model.module if isinstance(critic_model, DistributedDataParallel) else critic_model
             values_seq = critic_for_rollout(input_ids=gen_out, attention_mask=full_mask)
-            old_resp_values = values_seq.gather(1, logp_pos) * resp_value_mask
-            
-            ref_resp_logp = F.log_softmax(ref_model(input_ids=gen_out, attention_mask=full_mask).logits[:, :-1], dim=-1).gather(2, labels.unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+            old_resp_values = values_seq.gather(1, logp_pos) * resp_value_mask # [B, R]
+
+            # calculate reference log probabilities using the reference model
+            ref_resp_logp = F.log_softmax(
+                                ref_model(input_ids=gen_out, attention_mask=full_mask).logits[:, :-1], dim=-1
+                            ).gather(2, labels.unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
+            # put the total reward at the last token of each response, and 0 for other tokens
             token_rewards = torch.zeros_like(old_resp_logp)
             last_idx = resp_lengths - 1  # [B]
             token_rewards[torch.arange(B, device=args.device)[valid_resp], last_idx[valid_resp]] += rewards[valid_resp]  # 末尾加外部奖励
 
+            # calculate GAE
+            # delta_t = r_t + gamma * V_old(s_{t+1}) - V_old(s_t)
+            # A_t = delta_t + gamma * lambda * A_{t+1}
+            # calculate reversely, so that the last advantage can be used to calculate the previous one
             gen_len = old_resp_values.size(1); lastgaelam = torch.zeros(B, device=args.device); advs_rev = []
             for t in reversed(range(gen_len)):
                 nv = old_resp_values[:, t + 1] if t < gen_len - 1 else 0.0
-                delta = token_rewards[:, t] + args.gamma * nv - old_resp_values[:, t]
-                lastgaelam = delta + args.gamma * args.lam * lastgaelam
+                delta = token_rewards[:, t] + args.gamma * nv - old_resp_values[:, t] # TD error
+                lastgaelam = delta + args.gamma * args.lam * lastgaelam # GAE
                 advs_rev.append(lastgaelam)
             advantages = torch.stack(advs_rev[::-1], dim=1)  # [B, R]
+            # returns = A + V_old
             returns = advantages + old_resp_values  # [B, R]
 
+            # normalize advantages
             adv_mean = (advantages * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
             adv_var = ((advantages - adv_mean) ** 2 * resp_policy_mask).sum() / resp_policy_mask.sum().clamp(min=1)
             advantages = (advantages - adv_mean) * torch.rsqrt(adv_var + 1e-8) * resp_policy_mask
 
-        mb_size = max(1, min(args.mini_batch_size, B))
-        stop_ppo = False
+        mb_size = max(1, min(args.mini_batch_size, B)) # minibatch size for PPO updates
+        stop_ppo = False # early stopping flag
         policy_loss_sum = 0.0
         value_loss_sum = 0.0
         kl_sum = 0.0
@@ -156,13 +176,15 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
         for ppo_epoch in range(args.ppo_update_iters):
             if stop_ppo:
                 break
-            b_inds = torch.randperm(B, device=args.device)
+            b_inds = torch.randperm(B, device=args.device) # randomize the order of the batch
             for i in range(0, B, mb_size):
                 inds = b_inds[i:i + mb_size]
-                
+
+                # calculate current values using the critic model
                 mb_values_seq = critic_model(input_ids=gen_out[inds], attention_mask=full_mask[inds])
                 mb_resp_values = mb_values_seq.gather(1, logp_pos[inds])
 
+                # calculate current log probabilities using the actor model
                 with autocast_ctx:
                     res = actor_model(input_ids=gen_out[inds], attention_mask=full_mask[inds])
                     aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
@@ -190,17 +212,27 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                     dist.all_reduce(approx_kl_val, op=dist.ReduceOp.AVG)
                     
                 if approx_kl_val > args.early_stop_kl:
-                    stop_ppo = True
+                    stop_ppo = True # early stop if KL divergence exceeds threshold
                 
                 ratio = torch.exp(log_ratio)
                 clipfrac = ((((ratio - 1.0).abs() > args.clip_epsilon).float() * resp_policy_mask[inds]).sum()
                             / resp_policy_mask[inds].sum().clamp(min=1))
                 kl_ref_penalty = ((torch.exp(ref_resp_logp[inds] - mb_resp_logp) - (ref_resp_logp[inds] - mb_resp_logp) - 1.0)
                                   * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
+                
+                # Actor loss
+                # PPO objective:
+                # L^{CLIP} = E[min(r_t * A_t, clip(r_t, 1-eps, 1+eps) * A_t)]
                 policy_loss = ((torch.max(-advantages[inds] * ratio,
                                           -advantages[inds] * torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon))
                                * resp_policy_mask[inds]).sum() / resp_policy_mask[inds].sum().clamp(min=1)
                                + args.kl_coef * kl_ref_penalty)
+
+                # Critic loss
+                # PPO value function loss with clipping:
+                # V_clip = clip(V, V_old - eps_v, V_old + eps_v)
+                # L^{VF} = E[max((V - R)^2, (V_clip - R)^2)].
+                # E only consider the valid response tokens for the value loss 
                 value_loss = 0.5 * (torch.max((mb_resp_values - returns[inds]) ** 2,
                                               (torch.clamp(mb_resp_values, old_resp_values[inds] - args.cliprange_value,
                                                            old_resp_values[inds] + args.cliprange_value) - returns[inds]) ** 2)
@@ -228,8 +260,11 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                 grad_accum_step += 1
 
                 if grad_accum_step % args.accumulation_steps == 0:
+                    # clip gradients
                     clip_grad_norm_(actor_model.parameters(), args.grad_clip)
                     clip_grad_norm_(critic_model.parameters(), args.grad_clip)
+
+                    # update the models
                     actor_optimizer.step()
                     critic_optimizer.step()
                     actor_scheduler.step()
@@ -237,6 +272,7 @@ def ppo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, actor_sched
                     actor_optimizer.zero_grad()
                     critic_optimizer.zero_grad()
 
+        # If there are remaining gradients after the last mini-batch, perform an additional optimization step
         if grad_accum_step % args.accumulation_steps != 0:
             clip_grad_norm_(actor_model.parameters(), args.grad_clip)
             clip_grad_norm_(critic_model.parameters(), args.grad_clip)
@@ -376,7 +412,7 @@ if __name__ == "__main__":
     ref_model = ref_model.eval().requires_grad_(False)
     moe_suffix = '_moe' if lm_config.use_moe else ''
     ckp = f'{args.save_dir}/{base_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-    state_dict = torch.load(ckp, map_location=args.device)
+    state_dict = torch.load(ckp, map_location=args.device) # load checkpoint for critic model
     critic_model = CriticModel(lm_config)
     critic_model.load_state_dict(state_dict, strict=False)
     critic_model = critic_model.to(args.device)
@@ -427,9 +463,14 @@ if __name__ == "__main__":
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
         train_sampler and train_sampler.set_epoch(epoch)
-        setup_seed(42 + epoch); indices = torch.randperm(len(train_ds)).tolist()
+        # set a random seed for this epoch
+        setup_seed(42 + epoch)
+        # create a new random permutation of the dataset indices for each epoch
+        indices = torch.randperm(len(train_ds)).tolist()
+        # skip the first `start_step` steps if resuming from a checkpoint
         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
         batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
+
         loader = DataLoader(train_ds, batch_sampler=batch_sampler, num_workers=args.num_workers, pin_memory=True)
         if skip > 0: 
             Logger(f'Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始')

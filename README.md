@@ -586,7 +586,7 @@ MiniMind训练数据集下载地址： [ModelScope](https://www.modelscope.cn/da
 
 ## 结构
 
-`minimind-3` Dense 使用 Transformer Decoder-Only 结构，整体配置已经向 `Qwen3` 生态对齐，方便后续转换到 `transformers / llama.cpp / ollama / vllm`：
+`minimind-3` Dense 使用 **Transformer Decoder-Only 结构**，整体配置已经向 `Qwen3` 生态对齐，方便后续转换到 `transformers / llama.cpp / ollama / vllm`：
 
 * 采用预标准化（Pre-Norm）+ RMSNorm。
 * 使用 SwiGLU 激活函数。
@@ -613,6 +613,12 @@ MiniMind训练数据集下载地址： [ModelScope](https://www.modelscope.cn/da
 | minimind2-moe | 145M | 6400 | 32768 | 1e6 | 8 | 640 | 2 | 8 | 历史版本 |
 | minimind2 | 104M | 6400 | 32768 | 1e6 | 16 | 768 | 2 | 8 | 历史版本 |
 
+> 注：表中 `d_model` 指的是 Transformer 内部表示每个 token 的向量维度，这里的 “model” 指整个 Transformer 模型。
+>
+> 在 minimind-3 中，`d_model = 768`，对应代码中的 hidden_size=768。也就是说：
+> - 每个 token 经过 Embedding 后，变成一个 768 维向量。
+> - 这个向量依次经过 8 层 Transformer，**每层输入、输出的维度都保持为 768**。
+> - 最后通过输出层，把 768 维向量映射成词表中各个 token 的分数。
 
 ## 模型配置
 
@@ -628,8 +634,8 @@ Scaling Law 在小模型上往往会呈现出一些不同于大模型的现象�
 * `d_model`↑ + `n_layers`↓ -> 矮胖子
 * `d_model`↓ + `n_layers`↑ -> 瘦高个
 
-经典 Scaling Law 更强调训练数据量、参数量和训练步数的决定性作用，通常会弱化架构差异本身的影响；但在小模型区间，这个结论并不总是完全成立。
-MobileLLM 的一个核心观察是：在参数量固定时，深度往往比宽度更重要。也就是说，相比“宽而浅”的结构，“深而窄”的模型更容易学到抽象概念。
+经典 Scaling Law **更强调训练数据量、参数量和训练步数的决定性作用**，通常会**弱化架构差异本身的影响**；但在小模型区间，这个结论并不总是完全成立。
+MobileLLM 的一个核心观察是：在参数量固定时，**深度往往比宽度更重要**。也就是说，相比“宽而浅”的结构，“深而窄”的模型更容易学到抽象概念。
 例如当模型参数量固定在 `125M` 或 `350M` 时，`30~42` 层的狭长结构通常会优于 `12` 层左右的矮胖结构，在常识推理、问答、阅读理解等多个基准上都呈现出相近趋势。
 
 这和 MiniMind 在训练过程中围绕 `d_model` 与 `n_layers` 做参数分配实验时观察到的现象是一致的。不过“深而窄”里的“窄”也有下限：当 `d_model < 512` 时，词嵌入维度过窄带来的劣势会明显放大，额外增加 layers 往往不足以完全弥补固定 `q_head` 下 `d_head` 偏小的问题。
