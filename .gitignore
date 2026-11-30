@@ -5,3 +5,7 @@ out
 website/
 docs-minimind/
 minimind-3/
+
+*.jsonl
+*.msc
+*.mv
